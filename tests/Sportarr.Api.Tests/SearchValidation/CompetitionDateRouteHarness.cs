@@ -34,6 +34,7 @@ internal sealed class CompetitionDateRouteHarness : IAsyncDisposable
     public HttpClient Client { get; }
     public DateSourceTransport Transport { get; }
     public string DropFolder => Path.Combine(_directory, "drop");
+    public string LibraryFolder => Path.Combine(_directory, "library");
     public IServiceProvider Services => _app.Services;
     public Event Event { get; private set; } = null!;
     public Indexer Indexer { get; private set; } = null!;
@@ -52,7 +53,8 @@ internal sealed class CompetitionDateRouteHarness : IAsyncDisposable
         Client = app.GetTestClient();
     }
 
-    public static async Task<CompetitionDateRouteHarness> CreateAsync(int variant)
+    public static async Task<CompetitionDateRouteHarness> CreateAsync(int variant, bool useSqlite = false,
+        TimeProvider? timeProvider = null)
     {
         var directory = Path.Combine(Path.GetTempPath(), "sportarr-date-route-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -66,9 +68,18 @@ internal sealed class CompetitionDateRouteHarness : IAsyncDisposable
         builder.Services.AddSingleton(logs);
         var terminal = new TaskTerminalCapture();
         builder.Services.AddSingleton(terminal);
-        builder.Services.AddDbContextFactory<SportarrDbContext>(options => options.UseInMemoryDatabase(directory).AddInterceptors(terminal));
+        builder.Services.AddDbContextFactory<SportarrDbContext>(options =>
+        {
+            if (useSqlite)
+                options.UseSqlite($"Data Source={Path.Combine(directory, "sportarr.db")};Pooling=False");
+            else
+                options.UseInMemoryDatabase(directory);
+            options.AddInterceptors(terminal);
+        });
         builder.Services.AddMemoryCache();
+        builder.Services.AddSingleton(timeProvider ?? TimeProvider.System);
         builder.Services.AddSingleton<DownloadOwnershipCoordinator>();
+        builder.Services.AddSingleton<ImportFileSuppressionService>();
         var transport = new DateSourceTransport("date-route.invalid");
         builder.Services.AddSingleton<IHttpClientFactory>(transport);
         builder.Services.AddSingleton(transport.CreateClient("metadata"));
@@ -93,6 +104,8 @@ internal sealed class CompetitionDateRouteHarness : IAsyncDisposable
         app.MapTaskEndpoints();
         await app.StartAsync();
         var rig = new CompetitionDateRouteHarness(app, directory, transport);
+        if (useSqlite)
+            await rig.Db.Database.EnsureCreatedAsync();
         var configService = rig._scope.ServiceProvider.GetRequiredService<ConfigService>();
         var config = await configService.GetConfigAsync();
         config.EnableMultiPartEpisodes = false;
@@ -213,7 +226,8 @@ internal sealed class CompetitionDateRouteHarness : IAsyncDisposable
                 Unexpected.Add(uri.GetLeftPart(UriPartial.Path));
                 throw new InvalidOperationException("Unexpected cache test HTTP destination.");
             }
-            if (request.Method == HttpMethod.Get && uri.AbsolutePath == "/payload/athletics-date-offer")
+            if (request.Method == HttpMethod.Get &&
+                uri.AbsolutePath is "/payload/athletics-date-offer" or "/payload/prelims-offer")
             {
                 DescriptorAttempts++;
                 if (!DescriptorSucceeds)
@@ -222,8 +236,9 @@ internal sealed class CompetitionDateRouteHarness : IAsyncDisposable
                     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Gone));
                 }
 
+                var pieceHash = new string(uri.AbsolutePath == "/payload/prelims-offer" ? '1' : '0', 20);
                 var payload = Encoding.ASCII.GetBytes(
-                    "d8:announce31:http://tracker.invalid/announce4:infod6:lengthi1e4:name16:sportarr-fixture12:piece lengthi16384e6:pieces20:00000000000000000000ee");
+                    $"d8:announce31:http://tracker.invalid/announce4:infod6:lengthi1e4:name16:sportarr-fixture12:piece lengthi16384e6:pieces20:{pieceHash}ee");
                 Responses.Add(new { path = uri.PathAndQuery, status = 200, bytes = payload.Length });
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
